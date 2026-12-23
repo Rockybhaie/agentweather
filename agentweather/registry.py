@@ -64,9 +64,7 @@ class HopsworksRegistry:
             if project is None:
                 import hopsworks
 
-                project = hopsworks.login(api_key_value=config.HOPSWORKS_API_KEY,
-                                          **({"project": config.HOPSWORKS_PROJECT} if config.HOPSWORKS_PROJECT else {}),
-                                          **({"host": config.HOPSWORKS_HOST} if config.HOPSWORKS_HOST else {}))
+                project = hopsworks.login(**config.hopsworks_login_kwargs())
         self.mr = project.get_model_registry()
         self._cache: dict[str, tuple] = {}
 

@@ -74,7 +74,32 @@ LLM_TIMEOUT_S = _env_float("LLM_TIMEOUT_S", 30.0)
 
 HOPSWORKS_API_KEY = _env("HOPSWORKS_API_KEY")
 HOPSWORKS_PROJECT = _env("HOPSWORKS_PROJECT")
-HOPSWORKS_HOST = _env("HOPSWORKS_HOST")  # default host used by the client if unset
+HOPSWORKS_HOST = _env("HOPSWORKS_HOST")  # optional; Hopsworks SaaS host when unset
+
+
+def hopsworks_login_kwargs() -> dict:
+    """Arguments for hopsworks.login().
+
+    GitHub Actions passes unset secrets as empty strings. The Hopsworks client
+    reads HOPSWORKS_* variables itself and treats an empty HOPSWORKS_HOST as
+    the host, so empty ones are removed and the host is always given
+    explicitly (configured value, else the client's SaaS default).
+    """
+    for key in [k for k in os.environ if k.startswith("HOPSWORKS_")]:
+        if not os.environ[key].strip():
+            del os.environ[key]
+    host = HOPSWORKS_HOST
+    if not host:
+        try:
+            from hopsworks_common import constants
+
+            host = constants.HOSTS.SAAS_HOST
+        except Exception:  # noqa: BLE001 - layout differs across client versions
+            host = "eu-west.cloud.hopsworks.ai"
+    kwargs = {"api_key_value": HOPSWORKS_API_KEY, "host": host}
+    if HOPSWORKS_PROJECT:
+        kwargs["project"] = HOPSWORKS_PROJECT
+    return kwargs
 
 # "hopsworks" when credentials exist, otherwise a local parquet store that has
 # the same interface (used for offline development and tests).

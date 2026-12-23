@@ -150,12 +150,7 @@ class HopsworksStore(BaseStore):
         super().__init__()
         import hopsworks  # heavy import, only when needed
 
-        kwargs = {"api_key_value": config.HOPSWORKS_API_KEY}
-        if config.HOPSWORKS_PROJECT:
-            kwargs["project"] = config.HOPSWORKS_PROJECT
-        if config.HOPSWORKS_HOST:
-            kwargs["host"] = config.HOPSWORKS_HOST
-        self.project = hopsworks.login(**kwargs)
+        self.project = hopsworks.login(**config.hopsworks_login_kwargs())
         self.fs = self.project.get_feature_store()
         self._fgs: dict[str, object] = {}
         log.info("Connected to Hopsworks project '%s'", self.project.name)
