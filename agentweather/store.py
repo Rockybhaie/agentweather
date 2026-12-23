@@ -151,9 +151,38 @@ class HopsworksStore(BaseStore):
         import hopsworks  # heavy import, only when needed
 
         self.project = hopsworks.login(**config.hopsworks_login_kwargs())
-        self.fs = self.project.get_feature_store()
+        self.fs = self._open_feature_store()
         self._fgs: dict[str, object] = {}
         log.info("Connected to Hopsworks project '%s'", self.project.name)
+
+    def _open_feature_store(self):
+        """Open the project's feature store.
+
+        The default lookup assumes the store is named
+        "<project name>_featurestore". Some Hopsworks deployments (for
+        example Hopsable) name it differently, so when that lookup fails the
+        stores visible to the project are listed and the project's own one
+        is used. HOPSWORKS_FEATURE_STORE overrides the choice.
+        """
+        if config.HOPSWORKS_FEATURE_STORE:
+            return self.project.get_feature_store(config.HOPSWORKS_FEATURE_STORE)
+        try:
+            return self.project.get_feature_store()
+        except Exception as exc:  # noqa: BLE001 - fall back to listing the stores
+            log.warning("Default feature store lookup failed (%s); listing stores", exc)
+        from hopsworks_common import client
+
+        stores = client._get_connection()._feature_store_api._get_all()
+        log.info("Feature stores visible to project '%s': %s", self.project.name,
+                 [(s.name, s.project_name, s.project_id) for s in stores])
+        own = [s for s in stores if s.project_id == self.project.id]
+        chosen = (own or stores or [None])[0]
+        if chosen is None:
+            raise RuntimeError(
+                f"Project '{self.project.name}' has no feature store. Open the project in "
+                "Hopsworks and enable the Feature Store, or set HOPSWORKS_FEATURE_STORE.")
+        log.info("Using feature store '%s'", chosen.name)
+        return chosen
 
     def _get_fg(self, name: str, create: bool = False, sample: pd.DataFrame | None = None):
         if name in self._fgs:

@@ -75,6 +75,7 @@ LLM_TIMEOUT_S = _env_float("LLM_TIMEOUT_S", 30.0)
 HOPSWORKS_API_KEY = _env("HOPSWORKS_API_KEY")
 HOPSWORKS_PROJECT = _env("HOPSWORKS_PROJECT")
 HOPSWORKS_HOST = _env("HOPSWORKS_HOST")  # optional; Hopsworks SaaS host when unset
+HOPSWORKS_FEATURE_STORE = _env("HOPSWORKS_FEATURE_STORE")  # optional override
 
 
 def hopsworks_login_kwargs() -> dict:
