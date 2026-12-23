@@ -1,0 +1,9 @@
+# Dashboard only (Streamlit Community Cloud reads this file next to app.py). Python 3.11.
+hopsworks[python]==5.3.1
+streamlit==1.69.0
+pandas==2.3.3
+numpy==2.4.6
+pyarrow==26.0.1
+plotly==7.2.0
+requests==2.34.2
+python-dotenv==1.2.4

@@ -1,0 +1,80 @@
+name: Hourly feature pipeline + agents
+
+# Every hour: fetch OpenWeather / AQICN / Open-Meteo, write raw observations and
+# features to Hopsworks, then run the LangGraph agents (forecast -> alert ->
+# report -> drift). On significant drift the Drift Agent dispatches the training
+# workflow via the API; the `retrain` job below is the fallback if that fails.
+on:
+  schedule:
+    - cron: "7 * * * *"   # minute 7 of every hour (UTC)
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Agent mode (daily forces a weather report)"
+        type: choice
+        default: auto
+        options: [auto, hourly, daily]
+
+permissions:
+  contents: read
+  actions: write   # dispatch the training workflow
+  issues: write    # Drift Agent opens an issue to alert the team
+
+concurrency:
+  group: hourly-pipeline
+  cancel-in-progress: false
+
+env:
+  HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+  HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+  HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
+  OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
+  AQICN_TOKEN: ${{ secrets.AQICN_TOKEN }}
+  GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+  ALT_LLM_BASE_URL: ${{ secrets.ALT_LLM_BASE_URL }}
+  ALT_LLM_API_KEY: ${{ secrets.ALT_LLM_API_KEY }}
+  ALT_LLM_MODEL: ${{ vars.ALT_LLM_MODEL }}
+  TEAM_WEBHOOK_URL: ${{ secrets.TEAM_WEBHOOK_URL }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  CITY_NAME: ${{ vars.CITY_NAME }}
+  CITY_LAT: ${{ vars.CITY_LAT }}
+  CITY_LON: ${{ vars.CITY_LON }}
+  CITY_TZ: ${{ vars.CITY_TZ }}
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  features-and-agents:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      retrain: ${{ steps.agents.outputs.retrain }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+
+      - name: Feature pipeline (ingestion)
+        id: ingest
+        run: python main.py ingest
+
+      - name: Agents (forecast, alert, report, drift)
+        id: agents
+        if: ${{ !cancelled() }}   # still forecast from stored features if ingestion failed
+        run: python main.py agents --mode ${{ inputs.mode || 'auto' }}
+
+  retrain:
+    needs: features-and-agents
+    if: ${{ needs.features-and-agents.outputs.retrain == 'true' }}
+    uses: ./.github/workflows/training_pipeline.yml
+    with:
+      reason: drift
+    secrets: inherit

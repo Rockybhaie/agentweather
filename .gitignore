@@ -1,0 +1,18 @@
+# environments & secrets
+.venv/
+venv/
+.env
+.streamlit/secrets.toml
+# local feature store / registry / caches (Hopsworks is the source of truth)
+data/
+artifacts/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+
+# internship portal brief (not part of the deliverable)
+PROJECT INSTRUCTIONS FROM PORTAL.pdf
