@@ -200,6 +200,13 @@ def run(reason: str = "scheduled", model_types: list[str] | None = None, explain
     if explain:
         _explain(store, fitted, frame, train_idx, val_idx, run_id)
     store.flush()
+    if hasattr(store, "squash_history"):
+        # Hourly runs rewrite the current month's files; squashing once a day keeps
+        # the Hugging Face repo from accumulating every old copy.
+        try:
+            store.squash_history()
+        except Exception as exc:  # noqa: BLE001 - housekeeping only
+            log.warning("Squashing feature store history failed: %s", exc)
 
     result = {"train_run_id": run_id, "reason": reason, "val_days": val_days, "n_train": int(len(train_idx)),
               "n_val": int(len(val_idx)), "timings_s": {k: round(v, 1) for k, v in timings.items()},

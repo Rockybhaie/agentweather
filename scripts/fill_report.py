@@ -22,6 +22,16 @@ ORDER = ["aqi", "temperature", "precipitation", "rain_probability", "humidity", 
 MODELS = ["naive", "sarimax", "ridge", "random_forest", "lstm"]
 
 
+def _run_date(store) -> str:
+    """Date of the latest training run (the run the figures come from), else today."""
+    runs = store.read("training_runs")
+    if not runs.empty and "trained_at" in runs:
+        ts = pd.Timestamp(runs["trained_at"].max())
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts
+        return ts.tz_convert(config.CITY_TZ).strftime("%d %B %Y")
+    return pd.Timestamp.now(tz=config.CITY_TZ).strftime("%d %B %Y")
+
+
 def latest(df, key, time_col):
     return df[df[key] == df.sort_values(time_col)[key].iloc[-1]]
 
@@ -157,7 +167,7 @@ def main(template: Path, output: Path) -> None:
         "(rerun daily by the training workflow) report live success rates and latencies.")
 
     repl = {
-        "{{RUN_DATE}}": pd.Timestamp.now(tz=config.CITY_TZ).strftime("%d %B %Y"),
+        "{{RUN_DATE}}": _run_date(s),
         "{{IMPUTED_SHARE}}": f"{(feats['n_imputed'] > 0).mean() * 100:.2f} %",
         "{{EDA_FINDINGS}}": eda_findings,
         "{{VAL_WINDOW}}": val_window,

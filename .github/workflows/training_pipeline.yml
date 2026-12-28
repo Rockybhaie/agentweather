@@ -25,10 +25,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
-  HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
-  HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
-  HOPSWORKS_FEATURE_STORE: ${{ vars.HOPSWORKS_FEATURE_STORE }}
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  HF_NAMESPACE: ${{ vars.HF_NAMESPACE }}
+  HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+  HF_MODEL_REPO: ${{ vars.HF_MODEL_REPO }}
+  HF_PRIVATE: ${{ vars.HF_PRIVATE }}
   CITY_NAME: ${{ vars.CITY_NAME }}
   CITY_LAT: ${{ vars.CITY_LAT }}
   CITY_LON: ${{ vars.CITY_LON }}

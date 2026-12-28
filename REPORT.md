@@ -4,7 +4,7 @@
 
 **Repository:** this repo · **Dashboard:** `<Streamlit Community Cloud URL>` · **Run reproduced:** 23 December 2026
 
-All figures in this report come from an end-to-end run of the code in this repository: backfill → EDA → training → agent runs → agent evaluation. They can be regenerated with `python main.py backfill && python main.py eda && python main.py train && python main.py agents --mode daily && python main.py evaluate-agents`. The local run used the offline parquet backend. In production the same code writes to Hopsworks. The LLM key was not configured for the local run, so the numbers below exercise the fallback path. §7.3 explains how the LLM path was verified.
+All figures in this report come from an end-to-end run of the code in this repository: backfill → EDA → training → agent runs → agent evaluation. They can be regenerated with `python main.py backfill && python main.py eda && python main.py train && python main.py agents --mode daily && python main.py evaluate-agents`. The local run used the offline parquet backend. In production the same code writes to the Hugging Face Hub feature store and model registry (see issue 15). The LLM key was not configured for the local run, so the numbers below exercise the fallback path. §7.3 explains how the LLM path was verified.
 
 ---
 
@@ -12,7 +12,7 @@ All figures in this report come from an end-to-end run of the code in this repos
 
 ```
 OpenWeather ─┐                                   ┌─► Training pipeline (daily / on drift) ─► Model Registry
-AQICN ───────┼─► Feature pipeline (hourly) ─► Hopsworks Feature Store ◄──────────────────────────┘
+AQICN ───────┼─► Feature pipeline (hourly) ─► Feature Store (HF Hub) ◄────────────────────────────┘
 Open-Meteo ──┘   fuse · impute · features       │      ▲
                                                 ▼      │ Forecast Ledger, alerts, reports, logs
                                       LangGraph agents: Forecast → Alert → (Report) → Drift
@@ -247,7 +247,7 @@ In the reproduced runs no LLM key was configured, so all 4 calls were logged as 
 | 2 | OpenWeather AQI is on a 1–5 scale, incompatible with AQICN and Open-Meteo. | Implemented the US EPA AQI from concentrations (2024 breakpoints, EPA averaging windows) in `aqi.py`, unit-tested at the breakpoints. |
 | 3 | The ERA5 archive lags about 5 days, so recent days were missing from the archive. | `fetch_weather` uses the archive for older dates and the forecast API's recent-past data for the last 10 days. Future rows are always dropped so forecasts are never stored as observations. |
 | 4 | GitHub's hourly cron is best-effort (runs are delayed or skipped), which leaves holes in the feature store. | Each hourly run re-fetches and **re-fuses the last 96 h** and upserts by primary key, so skipped hours heal on the next run. The imputation handles the rest. |
-| 5 | Hopsworks materialises inserts asynchronously, and one job per insert is slow. | `store.py` **buffers writes per feature group** (one insert per group per run) and merges the run's own writes into reads (read-your-writes). The backfill waits for materialisation so training can read the data. |
+| 5 | Writing every insert separately is slow (one Hopsworks job or one Hugging Face commit per row batch), and later steps of a run need data that earlier steps wrote. | `store.py` **buffers writes per feature group** and flushes once per pipeline step (one commit per step on Hugging Face), and merges the run's own writes into reads (read-your-writes). |
 | 6 | Statsmodels returns time-invariant state-space matrices as 2-D arrays, which broke the vectorised SARIMAX forecast. | Handled both shapes. A unit test asserts equality with `get_forecast(24)`. |
 | 7 | The first LSTM was worse than naive (temperature RMSE 2.41 vs 1.65). | Switched to **residual learning** (predict y(t+24) − y(t)), lowered the learning rate, increased patience. AQI RMSE 28.3 → 24.7, and the LSTM now beats naive on most metrics. |
 | 8 | Data drift against the last 30 days flagged temperature (PSI 0.94) simply because December is colder: a retraining storm. | **Seasonally matched reference**: training rows within ±21 days of year of the live week. Temperature PSI fell to 0.31 with nearly equal means. |
@@ -257,6 +257,7 @@ In the reproduced runs no LLM key was configured, so all 4 calls were logged as 
 | 12 | LIME 0.2 returns the regression intercept as a dict, which crashed the explanation step. | Handled both formats, and verified the LIME output in the dashboard smoke test. |
 | 13 | Linear statistics (skew, IQR outliers) reported nonsense for wind direction in the EDA. | The EDA treats wind direction as circular (circular mean, resultant length, sector frequencies). |
 | 14 | Hourly data-drift *warnings* could open a GitHub issue every hour. | Issues are opened only for retrain events. Warnings go to the Actions annotation and webhook. |
+| 15 | **Hopsworks could not be used from GitHub Actions.** The free plan creates projects on Hopsable (eu.hopsable.com). Login worked, but its namenode, datanode and query-service endpoints are private cluster addresses (10.120.x.x), so every insert failed with `Connection to HopsFS failed`. Projects on the open Hopsworks cloud (eu-west), whose endpoints are public, require the paid plan. | With the programme's approval, the feature store and model registry moved to **Hugging Face Hub** (free, HTTPS only): a dataset repo holds every feature group as monthly parquet partitions with upsert-by-key, one commit per pipeline step and conflict-retry; a model repo holds versioned champions, `registry.json` and a model card. The storage layer kept its interface, so no pipeline or agent code changed, and the Hopsworks backend is still available. On the way, two Hopsworks client issues were fixed: an empty `HOPSWORKS_HOST` secret overrode the default host, and Hopsable names the feature store differently from `<project>_featurestore`. |
 
 ## 9. Limitations and next steps
 
@@ -267,4 +268,4 @@ In the reproduced runs no LLM key was configured, so all 4 calls were logged as 
 
 ## 10. How to reproduce
 
-See [README.md](README.md) §4 for the full setup (API keys, GitHub secrets, one-off backfill workflow, Streamlit deployment). Offline, everything runs with a local feature store: `python main.py backfill && python main.py train && python main.py agents --mode daily && streamlit run dashboard/app.py`. Tests: `python -m pytest -q tests` (13 tests, offline).
+See [README.md](README.md) §4 for the full setup (API keys, GitHub secrets, one-off backfill workflow, Streamlit deployment). Offline, everything runs with a local feature store: `python main.py backfill && python main.py train && python main.py agents --mode daily && streamlit run dashboard/app.py`. Tests: `python -m pytest -q tests` (18 tests, offline; the end-to-end test runs on both the local store and a fake Hugging Face Hub).

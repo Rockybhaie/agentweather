@@ -102,9 +102,24 @@ def hopsworks_login_kwargs() -> dict:
         kwargs["project"] = HOPSWORKS_PROJECT
     return kwargs
 
-# "hopsworks" when credentials exist, otherwise a local parquet store that has
-# the same interface (used for offline development and tests).
-STORE_BACKEND = _env("AW_STORE_BACKEND", "hopsworks" if HOPSWORKS_API_KEY else "local")
+# Hugging Face Hub: a dataset repo is the feature store, a model repo the model
+# registry. Repo ids default to <your HF user>/agentweather-feature-store and
+# <your HF user>/agentweather-model-registry.
+HF_TOKEN = _env("HF_TOKEN")
+HF_NAMESPACE = _env("HF_NAMESPACE")
+HF_DATASET_REPO = _env("HF_DATASET_REPO")
+HF_MODEL_REPO = _env("HF_MODEL_REPO")
+HF_PRIVATE = _env("HF_PRIVATE", "false").lower() == "true"
+HF_LIST_TTL_S = _env_float("HF_LIST_TTL_S", 60.0)  # how long a repo file listing is reused
+HF_CACHE_DIR = DATA_DIR / "hf_cache"
+
+# Backend: Hugging Face when an HF token (or a public dataset repo) is set,
+# Hopsworks when its key is set, otherwise a local parquet store with the same
+# interface (offline development, tests, CI).
+STORE_BACKEND = _env(
+    "AW_STORE_BACKEND",
+    "huggingface" if (HF_TOKEN or HF_DATASET_REPO) else ("hopsworks" if HOPSWORKS_API_KEY else "local"),
+)
 
 # Team notifications / training trigger
 TEAM_WEBHOOK_URL = _env("TEAM_WEBHOOK_URL")  # Slack/Discord compatible incoming webhook

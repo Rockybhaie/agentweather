@@ -120,8 +120,28 @@ def test_alert_validator_requires_json_and_severity():
     assert not v("not json")[0]
 
 
+@pytest.fixture(params=["local", "huggingface"])
+def fresh_backend(request, tmp_path, monkeypatch):
+    """A clean feature store + model registry: local parquet or a (fake) Hugging Face Hub."""
+    from agentweather import registry as registry_mod
+    from agentweather import store as store_mod
+
+    monkeypatch.setattr(config, "MODEL_CACHE_DIR", tmp_path / "model_cache")
+    if request.param == "local":
+        store = store_mod.LocalStore(tmp_path / "store")
+        reg = registry_mod.LocalRegistry(tmp_path / "registry")
+    else:
+        from tests.fake_hub import FakeHubRepo
+
+        store = store_mod.HuggingFaceStore(repo=FakeHubRepo(tmp_path / "hub_data", "tester/fs"))
+        reg = registry_mod.HuggingFaceRegistry(repo=FakeHubRepo(tmp_path / "hub_models", "tester/mr"))
+    monkeypatch.setattr(store_mod, "_STORE", store)
+    monkeypatch.setattr(registry_mod, "_REGISTRY", reg)
+    return request.param
+
+
 @pytest.mark.slow
-def test_end_to_end_training_agents_and_drift(raw_frame):
+def test_end_to_end_training_agents_and_drift(raw_frame, fresh_backend):
     from agentweather.agents.drift_agent import compute_model_drift
     from agentweather.agents.graph import run_graph
     from agentweather.features import process_raw

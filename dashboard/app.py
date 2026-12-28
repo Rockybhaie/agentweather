@@ -2,7 +2,7 @@
 
 Run locally:   streamlit run dashboard/app.py
 Deploy:        Streamlit Community Cloud -> main file `dashboard/app.py`,
-               secrets HOPSWORKS_API_KEY / HOPSWORKS_PROJECT (see README).
+               secret HF_TOKEN (a read token is enough; see README).
 """
 from __future__ import annotations
 
@@ -70,6 +70,24 @@ def load(name: str, days: float | None = None) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def load_recent(name: str, days: float, fallback_days: float = 60) -> pd.DataFrame:
+    """The last `days` of a group; if the pipeline paused, the last `days` it has.
+
+    The sidebar's staleness warning tells the reader how old the data is, so an
+    outage shows old data with a warning instead of an empty dashboard.
+    """
+    df = load(name, days)
+    if not df.empty:
+        return df
+    df = load(name, fallback_days)
+    if df.empty:
+        return df
+    time_col = config.FEATURE_GROUPS[name]["event_time"]
+    if time_col in df and pd.api.types.is_datetime64_any_dtype(df[time_col]):
+        df = df[df[time_col] >= df[time_col].max() - pd.Timedelta(days=days)]
+    return df.reset_index(drop=True)
+
+
 def latest_by(df: pd.DataFrame, key: str, time_col: str) -> pd.DataFrame:
     if df.empty:
         return df
@@ -100,9 +118,9 @@ def observed_metric(feats: pd.DataFrame, metric: str) -> pd.Series:
 
 
 # ------------------------------------------------------------------ load everything once
-feats_recent = load("weather_features", 3)
-ledger = load("forecast_ledger", 3)
-runs = load("ledger_runs", 14)
+feats_recent = load_recent("weather_features", 3)
+ledger = load_recent("forecast_ledger", 3)
+runs = load_recent("ledger_runs", 14)
 fc_run = latest_by(ledger, "run_id", "run_time") if not ledger.empty else ledger
 reports = load("weather_reports", 30)
 alerts = load("alerts", 14)
@@ -126,7 +144,7 @@ with st.sidebar:
         st.cache_data.clear()
         st.rerun()
     st.divider()
-    st.caption("Pipeline: OpenWeather + AQICN + Open-Meteo → Hopsworks Feature Store → SARIMAX / Ridge / "
+    st.caption("Pipeline: OpenWeather + AQICN + Open-Meteo → Feature Store (Hugging Face Hub) → SARIMAX / Ridge / "
                "Random Forest / LSTM → Model Registry → LangGraph agents (Forecast, Alert, Report, Drift).")
     if st.session_state.get("load_errors"):
         with st.expander("Load errors"):

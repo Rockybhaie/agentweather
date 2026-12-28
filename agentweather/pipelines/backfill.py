@@ -40,7 +40,7 @@ def run(days: int = config.BACKFILL_DAYS, wait: bool = True) -> dict:
     features, targets = process_raw(raw, start=start_ts, end=now)
     store.insert("weather_features", features)
     store.insert("weather_targets", targets)
-    # wait for Hopsworks materialisation so the training job can read the data
+    # make sure everything is committed before the training job reads it
     store.flush(wait=wait)
     summary = {
         "start": str(start_ts), "end": str(now), "raw_rows": int(len(raw)),

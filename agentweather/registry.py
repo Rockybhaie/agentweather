@@ -1,4 +1,5 @@
-"""Model-registry access layer (Hopsworks Model Registry or a local folder).
+"""Model-registry access layer (Hugging Face Hub model repo, Hopsworks Model
+Registry, or a local folder).
 
 One registry model per forecast metric (`agentweather_<metric>`). A new version
 is registered **only** when the training pipeline's challenger beats the
@@ -50,6 +51,108 @@ class LocalRegistry:
         shutil.copytree(local_dir, dst)
         log.info("Registered %s v%d (local) %s", name, v, metrics)
         return v
+
+
+class HuggingFaceRegistry:
+    """Model registry on a Hugging Face Hub model repo.
+
+    Layout: ``<model name>/v<version>/`` holds the saved model and its
+    meta.json; ``registry.json`` indexes every version with its validation
+    metrics and description, and the repo README (model card) shows the current
+    champions. A version is added only by register(), which the training
+    pipeline calls only when the challenger beats the champion, so the latest
+    version is always the champion.
+    """
+
+    backend = "huggingface"
+    INDEX = "registry.json"
+
+    def __init__(self, repo=None):
+        if repo is None:
+            from .hub import HubRepo, resolve_repo_id
+
+            repo_id = resolve_repo_id(config.HF_MODEL_REPO, "agentweather-model-registry", config.HF_TOKEN)
+            repo = HubRepo(repo_id, "model", token=config.HF_TOKEN, private=config.HF_PRIVATE)
+        self.repo = repo
+        self._cache: dict[str, tuple] = {}
+
+    def versions(self, name: str, files: list[str] | None = None) -> list[int]:
+        if files is None:
+            _, files = self.repo.snapshot()
+        found = set()
+        for f in files:
+            parts = f.split("/")
+            if len(parts) >= 3 and parts[0] == name and parts[1].startswith("v") and parts[1][1:].isdigit():
+                found.add(int(parts[1][1:]))
+        return sorted(found)
+
+    def get_champion(self, name: str):
+        if name in self._cache:
+            return self._cache[name]
+        sha, files = self.repo.snapshot()
+        versions = self.versions(name, files)
+        if not versions:
+            return None
+        v = versions[-1]
+        path = self.repo.download_folder(f"{name}/v{v}", config.MODEL_CACHE_DIR / "hub", sha)
+        meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
+        self._cache[name] = (v, path, meta)
+        return self._cache[name]
+
+    def _index(self, sha, files) -> dict:
+        if self.INDEX not in files:
+            return {}
+        return json.loads(Path(self.repo.download(self.INDEX, sha)).read_text(encoding="utf-8"))
+
+    def register(self, name: str, local_dir: Path, metrics: dict, description: str) -> int:
+        from datetime import datetime, timezone
+
+        from .hub import CommitConflict
+
+        clean = {k: float(v) for k, v in metrics.items() if isinstance(v, (int, float))}
+        local_dir = Path(local_dir)
+        for attempt in range(1, 6):
+            sha, files = self.repo.snapshot(max_age_s=0)
+            v = (self.versions(name, files) or [0])[-1] + 1
+            index = self._index(sha, files)
+            index.setdefault(name, []).append({
+                "version": v, "metrics": clean, "description": description,
+                "registered_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            })
+            payload = {f"{name}/v{v}/{f.relative_to(local_dir).as_posix()}": f
+                       for f in local_dir.rglob("*") if f.is_file()}
+            payload[self.INDEX] = json.dumps(index, indent=2).encode("utf-8")
+            payload["README.md"] = _model_card(index, self.repo.repo_id).encode("utf-8")
+            try:
+                self.repo.commit(payload, f"Register {name} v{v}", parent=sha)
+            except CommitConflict:
+                log.warning("Model registry moved on while registering %s (attempt %d); retrying", name, attempt)
+                continue
+            self._cache.pop(name, None)
+            log.info("Registered %s v%d on Hugging Face %s", name, v, clean)
+            return v
+        raise RuntimeError(f"Could not register {name} in {self.repo.repo_id}")
+
+
+def _model_card(index: dict, repo_id: str) -> str:
+    lines = [
+        "---", "tags:", "- weather-forecasting", "- air-quality", "- time-series", "---", "",
+        "# AgentWeather model registry", "",
+        "One model per forecast metric (24 h ahead). A new version is registered only when it beats the "
+        "current champion on the same validation window, so the latest version is the champion.", "",
+        "| Model | Champion version | Model type | Validation RMSE | Naive RMSE | MAE | R² | Registered |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for name in sorted(index):
+        last = index[name][-1]
+        m = last["metrics"]
+        words = (last.get("description") or "").split()
+        model_type = words[1] if len(words) > 1 else ""
+        fmt = lambda k: f"{m[k]:.4g}" if k in m else "-"  # noqa: E731
+        lines.append(f"| {name} | v{last['version']} | {model_type} | {fmt('val_rmse')} | {fmt('naive_rmse')} "
+                     f"| {fmt('val_mae')} | {fmt('val_r2')} | {last['registered_at'][:16]} |")
+    lines += ["", f"Full version history with metrics: `registry.json` in `{repo_id}`.", ""]
+    return "\n".join(lines)
 
 
 class HopsworksRegistry:
@@ -107,7 +210,12 @@ class HopsworksRegistry:
 def get_registry():
     global _REGISTRY
     if _REGISTRY is None:
-        _REGISTRY = HopsworksRegistry() if config.STORE_BACKEND == "hopsworks" else LocalRegistry()
+        if config.STORE_BACKEND == "huggingface":
+            _REGISTRY = HuggingFaceRegistry()
+        elif config.STORE_BACKEND == "hopsworks":
+            _REGISTRY = HopsworksRegistry()
+        else:
+            _REGISTRY = LocalRegistry()
     return _REGISTRY
 
 

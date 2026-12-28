@@ -1,7 +1,8 @@
 # Full pipeline (feature pipeline, training, agents). Tested with Python 3.11.
 # PyTorch: install the CPU wheel first to avoid the large CUDA build, e.g.
 #   pip install torch --index-url https://download.pytorch.org/whl/cpu
-hopsworks[python]==5.3.1
+huggingface_hub==2.8.0  # feature store (dataset repo) + model registry (model repo)
+# Optional Hopsworks backend: pip install "hopsworks[python]==5.3.1" and set HOPSWORKS_API_KEY
 pandas==2.3.3
 numpy==2.4.6
 pyarrow==26.0.1

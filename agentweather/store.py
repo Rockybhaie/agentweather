@@ -1,14 +1,19 @@
 """Feature-store access layer.
 
-`get_store()` returns a Hopsworks-backed store when HOPSWORKS_API_KEY is set,
-otherwise a local parquet store with the same interface (offline development,
-tests, CI). All features, raw observations, forecasts and logs go through this
-module, so "store all logs in the Feature Store" holds for every component.
+`get_store()` returns, in order of preference:
 
-Writes are buffered per feature group and flushed once per process (one
-Hopsworks materialisation job per group per run instead of one per row).
-Reads merge the rows written by the current process, so an agent sees data an
-earlier step of the same run inserted even before Hopsworks materialises it.
+* HuggingFaceStore - a Hugging Face Hub dataset repo used as the feature store
+  (HF_TOKEN set). Works from GitHub Actions and Streamlit Cloud over HTTPS.
+* HopsworksStore - Hopsworks Feature Store (HOPSWORKS_API_KEY set).
+* LocalStore - parquet files with the same interface (offline dev, tests, CI).
+
+All features, raw observations, forecasts and logs go through this module, so
+"store all logs in the Feature Store" holds for every component.
+
+Writes are buffered per feature group and flushed once per pipeline step (one
+commit / materialisation per step instead of one per row). Reads merge the rows
+written by the current process, so an agent sees data an earlier step of the
+same run inserted even before it is flushed.
 """
 from __future__ import annotations
 
@@ -141,6 +146,116 @@ class LocalStore(BaseStore):
         tmp.replace(p)
 
 
+class HuggingFaceStore(BaseStore):
+    """Feature store on a Hugging Face Hub dataset repo.
+
+    Layout: ``feature_store/<group>_v<version>/<YYYY-MM>.parquet``, partitioned
+    by the month of the group's event time, so an hourly run rewrites only the
+    current month's file. A flush is one commit: for every touched partition the
+    latest file is downloaded, merged with the new rows (upsert by primary key)
+    and uploaded. The commit is based on the head it read; if another job
+    committed in between, the merge is redone on the new head.
+    """
+
+    backend = "huggingface"
+    PREFIX = "feature_store"
+    MAX_COMMIT_ATTEMPTS = 5
+
+    def __init__(self, repo=None):
+        super().__init__()
+        if repo is None:
+            from .hub import HubRepo, resolve_repo_id
+
+            repo_id = resolve_repo_id(config.HF_DATASET_REPO, "agentweather-feature-store", config.HF_TOKEN)
+            repo = HubRepo(repo_id, "dataset", token=config.HF_TOKEN, private=config.HF_PRIVATE)
+        self.repo = repo
+        log.info("Using Hugging Face feature store %s", self.repo.repo_id)
+
+    # -- layout -------------------------------------------------------------------
+    def _dir(self, name: str) -> str:
+        return f"{self.PREFIX}/{name}_v{config.FEATURE_GROUPS[name]['version']}"
+
+    @staticmethod
+    def _partition_keys(df: pd.DataFrame, time_col: str) -> pd.Series:
+        if time_col in df and pd.api.types.is_datetime64_any_dtype(df[time_col]):
+            keys = df[time_col].dt.strftime("%Y-%m")
+            return keys.fillna("unknown")
+        return pd.Series("unknown", index=df.index)
+
+    def _files(self, name: str, sha_files=None) -> tuple[str | None, list[str]]:
+        sha, files = sha_files or self.repo.snapshot()
+        prefix = self._dir(name) + "/"
+        return sha, sorted(f for f in files if f.startswith(prefix) and f.endswith(".parquet"))
+
+    # -- read ---------------------------------------------------------------------
+    def _read(self, name, since, time_col):
+        sha, files = self._files(name)
+        if not files:
+            return pd.DataFrame()
+        if since is not None and time_col == config.FEATURE_GROUPS[name]["event_time"]:
+            month = _naive(since).strftime("%Y-%m")
+            files = [f for f in files if f.rsplit("/", 1)[-1][:-8] >= month or f.endswith("unknown.parquet")]
+        frames = [pd.read_parquet(self.repo.download(f, sha)) for f in files]
+        frames = [f for f in frames if not f.empty]
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+    # -- write --------------------------------------------------------------------
+    def flush(self, name: str | None = None, wait: bool = False) -> None:
+        import tempfile
+
+        from .hub import CommitConflict
+
+        names = [name] if name else list(self._pending)
+        batch = {}
+        for n in names:
+            frames = self._pending.pop(n, [])
+            if frames:
+                pk = config.FEATURE_GROUPS[n]["pk"]
+                batch[n] = pd.concat(frames, ignore_index=True).drop_duplicates(pk, keep="last")
+        if not batch:
+            return
+        summary = ", ".join(f"{n} (+{len(df)})" for n, df in batch.items())
+        for attempt in range(1, self.MAX_COMMIT_ATTEMPTS + 1):
+            with tempfile.TemporaryDirectory() as tmp:
+                sha, all_files = self.repo.snapshot(max_age_s=0)
+                files = self._build_partitions(batch, sha, set(all_files), Path(tmp))
+                try:
+                    self.repo.commit(files, f"Ingest: {summary}", parent=sha)
+                except CommitConflict:
+                    log.warning("Feature store moved on during flush (attempt %d); merging again", attempt)
+                    continue
+                except Exception as exc:
+                    log.error("Writing to the Hugging Face feature store failed: %s", exc)
+                    raise
+            for n, df in batch.items():
+                log.info("Wrote %d rows to feature group '%s' (%s)", len(df), n, self.backend)
+            return
+        raise RuntimeError(f"Could not commit to {self.repo.repo_id} after {self.MAX_COMMIT_ATTEMPTS} attempts")
+
+    def _build_partitions(self, batch, sha, existing: set, tmp: Path) -> dict:
+        files = {}
+        for n, df in batch.items():
+            spec = config.FEATURE_GROUPS[n]
+            keys = self._partition_keys(df, spec["event_time"])
+            for key, part in df.groupby(keys, sort=True):
+                path = f"{self._dir(n)}/{key}.parquet"
+                if path in existing:
+                    old = _normalise(pd.read_parquet(self.repo.download(path, sha)))
+                    part = pd.concat([old, part], ignore_index=True)
+                part = part.drop_duplicates(spec["pk"], keep="last").reset_index(drop=True)
+                local = tmp / path.replace("/", "__")
+                part.to_parquet(local, index=False)
+                files[path] = local
+        return files
+
+    def _write(self, name, df, wait=False):  # pragma: no cover - flush() is overridden
+        self._pending.setdefault(name, []).append(df)
+        self.flush(name)
+
+    def squash_history(self) -> None:
+        self.repo.squash_history("Squash feature store history")
+
+
 class HopsworksStore(BaseStore):
     """Hopsworks Feature Store (offline feature groups)."""
 
@@ -231,7 +346,9 @@ class HopsworksStore(BaseStore):
 def get_store() -> BaseStore:
     global _STORE
     if _STORE is None:
-        if config.STORE_BACKEND == "hopsworks":
+        if config.STORE_BACKEND == "huggingface":
+            _STORE = HuggingFaceStore()
+        elif config.STORE_BACKEND == "hopsworks":
             _STORE = HopsworksStore()
         else:
             _STORE = LocalStore()

@@ -5,9 +5,12 @@
 | | |
 |---|---|
 | **Metrics forecast** | AQI · temperature (°C) · precipitation (mm and rain probability) · humidity (%) · UV Index · wind (speed and direction) |
-| **Stack** | Python · scikit-learn · PyTorch · statsmodels SARIMAX · Hopsworks Feature Store and Model Registry · LangGraph · Groq LLM API · GitHub Actions · Streamlit · OpenWeather + AQICN (+ Open-Meteo) · SHAP + LIME |
+| **Stack** | Python · scikit-learn · PyTorch · statsmodels SARIMAX · Feature Store and Model Registry on Hugging Face Hub (Hopsworks backend also included) · LangGraph · Groq LLM API · GitHub Actions · Streamlit · OpenWeather + AQICN (+ Open-Meteo) · SHAP + LIME |
 | **Dashboard** | `<add your Streamlit Community Cloud URL here after deploying – see §5>` |
 | **Report** | [REPORT.md](REPORT.md) covers data sources, imputation, model choices, issues and fixes, and agent performance |
+| **Feature store** | Hugging Face Hub dataset repo `<user>/agentweather-feature-store`; model registry: model repo `<user>/agentweather-model-registry` |
+
+> **Why Hugging Face Hub instead of Hopsworks?** Hopsworks' free plan now creates projects on Hopsable, whose feature-store storage and query endpoints are private to the cluster, so GitHub Actions and Streamlit Cloud can log in but cannot read or write data. Projects on the open Hopsworks cloud need the paid plan. The programme approved a free alternative, so the feature store and model registry run on Hugging Face Hub. The Hopsworks backend is still in the code (`HopsworksStore`, `HopsworksRegistry`) and is used when `HOPSWORKS_API_KEY` is set instead of `HF_TOKEN`. Details: REPORT §8, issue 15.
 
 ---
 
@@ -27,9 +30,9 @@ flowchart LR
   subgraph GHA_D[GitHub Actions – daily / on drift]
     TP[Training pipeline<br/>naive · SARIMAX · Ridge · RF · LSTM]
   end
-  subgraph HW[Hopsworks]
-    FS[(Feature Store<br/>features · targets · raw<br/>Forecast Ledger · logs)]
-    MR[(Model Registry<br/>one champion per metric)]
+  subgraph HF[Hugging Face Hub]
+    FS[(Feature Store – dataset repo<br/>features · targets · raw<br/>Forecast Ledger · logs)]
+    MR[(Model Registry – model repo<br/>one champion per metric)]
   end
   OW & AQ & OM --> FP --> FS
   FS --> TP --> MR
@@ -53,7 +56,7 @@ START → load_ledger → Forecast Agent → Alert Agent ─(report due or new a
 | Fuse and time-align into one record per timestamp | [`fusion.py`](agentweather/fusion.py) `fuse_sources`: hourly flooring, averaging of the available sources (circular mean for wind), per-source raw rows kept in `raw_observations` |
 | Impute API or sensor gaps with a documented strategy | [`fusion.py`](agentweather/fusion.py) `impute` and REPORT §3: interpolation ≤ 3 h → same hour yesterday ≤ 48 h → hour-of-day climatology; flags `n_imputed` and `long_gap` |
 | Time features (hour, day, month) and derived features (rate of change, rolling averages) | [`features.py`](agentweather/features.py): calendar and cyclic features, lags, 1/3/24 h differences, rolling mean/std/max, heat index |
-| Store features and raw observations in Hopsworks | [`store.py`](agentweather/store.py) → `weather_features`, `raw_observations`, `weather_targets` |
+| Store features and raw observations in the Feature Store | [`store.py`](agentweather/store.py) → `weather_features`, `raw_observations`, `weather_targets` |
 | Run the pipeline every hour | [`.github/workflows/hourly_pipeline.yml`](.github/workflows/hourly_pipeline.yml) (`main.py ingest`) |
 | Backfill with the same pipeline; 24 h-shifted targets; newest 24 h for forecasting only | [`pipelines/backfill.py`](agentweather/pipelines/backfill.py) → `features.process_raw` (same code as hourly), `make_targets`, test `test_targets_are_observations_24h_ahead` |
 | Fetch features and targets from the Feature Store | [`training_pipeline.load_training_frame`](agentweather/pipelines/training_pipeline.py) |
@@ -86,8 +89,9 @@ agentweather/
   aqi.py               US-EPA AQI from concentrations
   fusion.py            source fusion + imputation
   features.py          feature engineering + 24 h targets (shared by backfill and hourly)
-  store.py             Hopsworks Feature Store (or local parquet fallback)
-  registry.py          Hopsworks Model Registry (or local fallback)
+  hub.py               Hugging Face Hub adapter (list, download, commit)
+  store.py             Feature Store: Hugging Face dataset repo (or Hopsworks, or local parquet)
+  registry.py          Model Registry: Hugging Face model repo (or Hopsworks, or local folder)
   models/              naive, SARIMAX, Ridge, Random Forest, LSTM
   evaluation.py        RMSE / MAE / R², frame assembly
   explain.py           SHAP + LIME
@@ -111,7 +115,7 @@ tests/                 unit + end-to-end tests (no network, no keys)
 |---|---|---|
 | [OpenWeather](https://openweathermap.org/api) | Sign up → *API keys*. The free plan covers current weather and Air Pollution (incl. history). New keys can take up to 2 h to activate. | `OPENWEATHER_API_KEY` |
 | [AQICN](https://aqicn.org/data-platform/token/) | Request a token by email. | `AQICN_TOKEN` |
-| [Hopsworks](https://www.hopsworks.ai/) | Create a free project → *Account settings → API keys* → new key with all scopes. | `HOPSWORKS_API_KEY`, `HOPSWORKS_PROJECT` (project name), optional `HOPSWORKS_HOST` |
+| [Hugging Face](https://huggingface.co/join) | Sign up → *Settings → Access Tokens* → **Create new token** → type **Write**. The pipelines create the two repos on the first run. | `HF_TOKEN` |
 | [Groq](https://console.groq.com/keys) | Create an API key (free tier). | `GROQ_API_KEY` |
 | Slack/Discord webhook (optional) | Incoming-webhook URL for drift alerts. | `TEAM_WEBHOOK_URL` |
 
@@ -121,7 +125,7 @@ Open-Meteo needs no key.
 
 1. Push this repository to GitHub. A public repository gets unlimited Actions minutes, which the hourly schedule needs.
 2. *Settings → Secrets and variables → Actions → New repository secret*: add every secret above.
-3. Optional *Variables* to change the city: `CITY_NAME`, `CITY_LAT`, `CITY_LON`, `CITY_TZ` (defaults: Karachi).
+3. Optional *Variables* to change the city: `CITY_NAME`, `CITY_LAT`, `CITY_LON`, `CITY_TZ` (defaults: Karachi). Optional repo settings: `HF_NAMESPACE`, `HF_DATASET_REPO`, `HF_MODEL_REPO`, `HF_PRIVATE` (`true` for private repos).
 4. *Settings → Actions → General → Workflow permissions*: select **Read and write permissions**. The Drift Agent uses this to dispatch training and open drift issues.
 5. *Actions → "Historical backfill (run once)" → Run workflow*. It backfills about 400 days, trains the first champions and runs the agents once.
 6. From then on, the **hourly** and **daily training** schedules run on their own. You can also run them manually from the Actions tab.
@@ -132,7 +136,7 @@ Open-Meteo needs no key.
 python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
-cp .env.example .env                                      # fill in keys (or leave Hopsworks empty → local store)
+cp .env.example .env                                      # fill in keys (leave HF_TOKEN empty → local store)
 
 python main.py backfill --days 400   # historical features + targets
 python main.py eda                   # EDA report → reports/eda/
@@ -144,7 +148,7 @@ streamlit run dashboard/app.py       # dashboard
 python -m pytest -q tests            # tests (offline)
 ```
 
-Without `HOPSWORKS_API_KEY`, the same code uses a local parquet feature store (`data/store`) and registry (`artifacts/registry`). Everything still runs offline.
+Without `HF_TOKEN` (or `HOPSWORKS_API_KEY`), the same code uses a local parquet feature store (`data/store`) and registry (`artifacts/registry`). Everything still runs offline.
 
 ## 5. Deploy the dashboard (Streamlit Community Cloud)
 
@@ -152,13 +156,13 @@ Without `HOPSWORKS_API_KEY`, the same code uses a local parquet feature store (`
 2. **Main file path:** `dashboard/app.py`. *Advanced settings* → Python **3.11**.
 3. **Secrets** (TOML):
    ```toml
-   HOPSWORKS_API_KEY = "..."
-   HOPSWORKS_PROJECT = "..."
-   # HOPSWORKS_HOST = "..."   # only if you use a non-default Hopsworks host
+   HF_TOKEN = "hf_..."   # a Read token is enough for the dashboard
    ```
 4. Deploy, then paste the public URL into the table at the top of this README and into REPORT.md.
 
-## 6. Feature groups (Hopsworks)
+## 6. Feature groups (Hugging Face feature store)
+
+Each group is stored as `feature_store/<group>_v1/<YYYY-MM>.parquet` in the dataset repo, partitioned by the month of its event time and upserted by primary key. Every pipeline step writes all its groups in one commit; if another job committed first, the step re-reads and merges again. The daily training run squashes the repo history so hourly rewrites do not pile up. Models are stored as `agentweather_<metric>/v<k>/` in the model repo, with `registry.json` (every version and its validation metrics) and a model card listing the champions.
 
 | Group | Content |
 |---|---|

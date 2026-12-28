@@ -16,10 +16,11 @@ permissions:
   issues: write
 
 env:
-  HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
-  HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
-  HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
-  HOPSWORKS_FEATURE_STORE: ${{ vars.HOPSWORKS_FEATURE_STORE }}
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  HF_NAMESPACE: ${{ vars.HF_NAMESPACE }}
+  HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+  HF_MODEL_REPO: ${{ vars.HF_MODEL_REPO }}
+  HF_PRIVATE: ${{ vars.HF_PRIVATE }}
   OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
   AQICN_TOKEN: ${{ secrets.AQICN_TOKEN }}
   GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
