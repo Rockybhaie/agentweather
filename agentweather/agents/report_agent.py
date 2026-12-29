@@ -110,8 +110,25 @@ def template_report(s: dict, hazards: list[dict]) -> tuple[str, str]:
     return headline, "\n\n".join([p1, p2, p3])
 
 
+_TYPO = str.maketrans({"\u202f": " ", "\u00a0": " ", "\u2009": " ", "\u2011": "-", "\u2010": "-"})
+
+
+def clean_llm_text(text: str) -> str:
+    """Normalise LLM output: plain spaces/hyphens, and a bare 'HEADLINE:' line even
+    when the model wraps it in markdown (e.g. '**HEADLINE: ...**' or '## Headline: ...')."""
+    text = (text or "").translate(_TYPO)
+    lines = []
+    for line in text.splitlines():
+        m = re.match(r"^[\s#>*_]*HEADLINE\s*:\s*(.*)$", line, flags=re.I)
+        if m:
+            line = "HEADLINE: " + m.group(1).strip().strip("*_").strip()
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def make_validator(s: dict):
     def validate(text: str):
+        text = clean_llm_text(text)
         if not re.search(r"^\s*HEADLINE:\s*\S", text, flags=re.I | re.M):
             return False, "missing HEADLINE line"
         words = len(text.split())
@@ -167,6 +184,7 @@ def report_agent(state: AgentState) -> dict:
                     tmax=s["tmax"], aqi_max=s["aqi_max"]),
         validator=make_validator(s), max_tokens=900, temperature=0.6)
     if text:
+        text = clean_llm_text(text)
         m = re.search(r"^\s*HEADLINE:\s*(.+)$", text, flags=re.I | re.M)
         headline = m.group(1).strip().strip("*").strip()
         body = (text[:m.start()] + text[m.end():]).strip().strip("*").strip()

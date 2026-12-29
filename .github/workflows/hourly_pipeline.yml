@@ -6,7 +6,10 @@ name: Hourly feature pipeline + agents
 # workflow via the API; the `retrain` job below is the fallback if that fails.
 on:
   schedule:
-    - cron: "7 * * * *"   # minute 7 of every hour (UTC)
+    # GitHub drops many scheduled runs (best effort), so two slots per hour make an
+    # hourly run far more likely; the concurrency group below prevents overlaps.
+    - cron: "7 * * * *"    # minute 7 of every hour (UTC)
+    - cron: "37 * * * *"   # second chance in the same hour
   workflow_dispatch:
     inputs:
       mode:

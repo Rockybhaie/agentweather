@@ -120,7 +120,7 @@ def _llm_sentence(calls: pd.DataFrame) -> str:
     if len(retired):
         models = ", ".join(f"`{m}`" for m in sorted(retired["model"].unique()))
         parts.append(f"{len(retired)} failures were Groq answering *model not found*: the provider had retired {models}. "
-                     "The fallback chain published the template text every time, and the client now uses Groq's "
+                     "Until the switch, the fallback chain published the template text on each of those runs; the client now uses Groq's "
                      "current GPT-OSS models and switches automatically when a model is retired (issue 17).")
     return " ".join(parts) + " " + tail
 

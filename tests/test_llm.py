@@ -74,3 +74,15 @@ def test_all_retired_and_nothing_available_falls_back_to_template(monkeypatch):
                        lister=lambda *a, **k: Resp(500, {}))
     text, info = client.complete("report", "sys", "user")
     assert text is None and info["source"] == "template"
+
+
+def test_report_validator_accepts_markdown_headline():
+    from agentweather.agents.report_agent import clean_llm_text, make_validator
+
+    body = ("Karachi will see a dry and mild day with a high of 23 °C and a peak AQI of 85. " * 8).strip()
+    raw = f"**HEADLINE: Dry Skies Over Karachi\u2019s Mid\u2011Week**\n\n{body}"
+    ok, why = make_validator({"tmax": 23.0, "aqi_max": 85.0})(raw)
+    assert ok, why
+    cleaned = clean_llm_text(raw)
+    assert cleaned.splitlines()[0] == "HEADLINE: Dry Skies Over Karachi\u2019s Mid-Week"
+    assert "\u202f" not in clean_llm_text("23\u202f°C")
