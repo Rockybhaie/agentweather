@@ -6,7 +6,7 @@
 |---|---|
 | **Metrics forecast** | AQI · temperature (°C) · precipitation (mm and rain probability) · humidity (%) · UV Index · wind (speed and direction) |
 | **Stack** | Python · scikit-learn · PyTorch · statsmodels SARIMAX · Feature Store and Model Registry on Hugging Face Hub (Hopsworks backend also included) · LangGraph · Groq LLM API · GitHub Actions · Streamlit · OpenWeather + AQICN (+ Open-Meteo) · SHAP + LIME |
-| **Dashboard** | `<add your Streamlit Community Cloud URL here after deploying – see §5>` |
+| **Dashboard** | [https://agentweather-nraextuzmdhebsbmwcmnps.streamlit.app/](https://agentweather-nraextuzmdhebsbmwcmnps.streamlit.app/) |
 | **Report** | [REPORT.md](REPORT.md) covers data sources, imputation, model choices, issues and fixes, and agent performance |
 | **Feature store** | Hugging Face Hub dataset repo `<user>/agentweather-feature-store`; model registry: model repo `<user>/agentweather-model-registry` |
 

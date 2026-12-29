@@ -2,7 +2,7 @@
 
 **City:** Karachi, Pakistan (24.86° N, 67.00° E, UTC+5) · **Forecast horizon:** 24 hours · **Metrics:** AQI, temperature, precipitation (mm and rain probability), humidity, UV Index, wind (speed and direction)
 
-**Repository:** this repo · **Dashboard:** `<Streamlit Community Cloud URL>` · **Run reproduced:** 23 December 2026
+**Repository:** this repo · **Dashboard:** [https://agentweather-nraextuzmdhebsbmwcmnps.streamlit.app/](https://agentweather-nraextuzmdhebsbmwcmnps.streamlit.app/) · **Run reproduced:** 23 December 2026
 
 All figures in this report come from an end-to-end run of the code in this repository: backfill → EDA → training → agent runs → agent evaluation. They can be regenerated with `python main.py backfill && python main.py eda && python main.py train && python main.py agents --mode daily && python main.py evaluate-agents`. The local run used the offline parquet backend. In production the same code writes to the Hugging Face Hub feature store and model registry (see issue 15). The LLM key was not configured for the local run, so the numbers below exercise the fallback path. §7.3 explains how the LLM path was verified.
 
