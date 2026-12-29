@@ -31,14 +31,14 @@ Open-Meteo ──┘   fuse · impute · features       │      ▲
 | Source | Endpoint(s) | Variables used | History | Role |
 |---|---|---|---|---|
 | **OpenWeather** | `/data/2.5/weather`, `/data/2.5/air_pollution`, `/air_pollution/history` | temperature, humidity, pressure, wind speed and direction, clouds, rain 1 h; PM2.5, PM10, O₃, NO₂, SO₂, CO | Air pollution since Nov 2020 (free); weather: current only | live weather; pollutant history and live |
-| **AQICN** | `/feed/geo:lat;lon/` | station US-EPA AQI, t, h, p, wind | none (no history API) | live ground-station AQI |
+| **AQICN** | `/feed/geo:lat;lon/`, `/map/bounds/`, `/feed/@uid/` | station US-EPA AQI, t, h, p, wind | none (no history API) | live ground-station AQI, only from a station within 50 km that reported in the last 3 h |
 | **Open-Meteo** (keyless) | ERA5 archive, forecast API (recent past), CAMS air-quality API | all weather variables, `us_aqi`, pollutants, **UV index** | years | long history for the backfill; UV index; gap-healing each hour |
 
 Notes:
 * **AQI scale.** OpenWeather's own AQI is a 1–5 index. Its concentrations are converted to the **US EPA AQI** in `aqi.py`, using the 2024 PM2.5 breakpoints and EPA averaging periods (24 h PM, 8 h O₃/CO, 1 h NO₂/SO₂). All AQI values are therefore on one 0–500 scale, comparable with AQICN and Open-Meteo `us_aqi`.
 * **UV index.** It is not in OpenWeather's free endpoints, so it comes from the CAMS-based Open-Meteo air-quality API, which has history. That keeps training and serving consistent.
 * **Rain probability.** It is not an observable quantity. The target is the observed rain occurrence 24 h ahead (`precipitation ≥ 0.1 mm/h`), and the models' outputs, clipped to [0, 1], are the probability. Its RMSE is therefore √Brier score.
-* **Stale data.** AQICN readings older than 3 hours are treated as missing, which handles sensor or station outages.
+* **Stale data and distant stations.** AQICN readings older than 3 hours are treated as missing, and only stations within 50 km of the city are used (issue 16). In the live runs, Karachi's AQICN station (US Consulate, @11790) was offline, so AQICN contributed no rows and AQI came from Open-Meteo CAMS and OpenWeather. The integration is live and picks the station up automatically when it reports again.
 
 ## 3. Fusion and imputation
 
@@ -261,14 +261,15 @@ With calibrated thresholds, a clean week trips a given feature only **3.3 %** of
 | 16 | AQICN's geo feed returns the *nearest* station, and for Karachi that was **SAC ISRO Bopal, Ahmedabad** (about 590 km away). One such reading reached `raw_observations` and was fused into one hour's features. | `sources/aqicn.py` now uses a station only within `AQICN_MAX_DISTANCE_KM` (default 50 km). Otherwise it searches the stations in a box around the city (`map/bounds`) and, if none is close enough, skips AQICN for that hour with a warning, and the other sources cover it. The distant reading was deleted from the feature store, and the hourly 96 h re-fusion rebuilt that hour. Covered by `tests/test_sources.py`. |
 | 17 | Groq retired `llama-3.3-70b-versatile` and `llama-3.1-8b-instant` from self-serve access. Every live LLM call returned *HTTP 404 model_not_found*, so all alerts and reports were published from the templates. The fallback worked as designed, but the LLM path was never used. | The defaults are now Groq's production models `openai/gpt-oss-120b` → `openai/gpt-oss-20b` (with `reasoning_effort: low` and token headroom for these reasoning models). On *model not found* the client lists Groq's available models once, puts the best text models in place of the retired one and skips it for the rest of the process. Covered by `tests/test_llm.py`. |
 | 18 | After the model switch, `gpt-oss-120b` wrote its report headline in markdown bold (`**HEADLINE: …**`), which the report validator rejected, so the chain fell through to `gpt-oss-20b`. It also used narrow no-break spaces and non-breaking hyphens. | `clean_llm_text` normalises LLM output before validation and parsing: a markdown-wrapped headline becomes a plain `HEADLINE:` line, and special spaces and hyphens become plain ones. Covered by `test_report_validator_accepts_markdown_headline`. |
+| 19 | In the hourly runs OpenWeather's 5-day *air-pollution history* request timed out (3 × 30 s), and because the client fetched everything in one step, the current weather and current pollution, which do respond, were lost too. | The three OpenWeather requests are now independent: a failing one is logged and the others are still used. Hourly runs fetch only the last 6 h of history (older hours are already in the store), with a 20 s timeout, and the backfill requests history in 30-day chunks, skipping a chunk that times out instead of losing all of it. Covered by `test_openweather_keeps_current_data_when_history_times_out`. |
 
 ## 9. Limitations and next steps
 
 * The models learn from about 13 months of one location. The monsoon season appears once in training, so rain skill is uncertain until more seasons accumulate. Daily retraining and champion/challenger handle this incrementally.
-* AQICN's station AQI is often higher than CAMS model AQI in Karachi. Averaging the sources gives a mild level shift once AQICN joins live, which the Drift Agent is designed to surface. Bias-correcting CAMS against the station once enough live overlap exists would remove it.
+* Karachi's only AQICN station was offline during the live runs. When it reports again, its station AQI is likely to be higher than CAMS model AQI; averaging the sources would then give a mild level shift, which the Drift Agent is designed to surface. Bias-correcting CAMS against the station once enough live overlap exists would remove it.
 * Forecast intervals come from validation residual quantiles and are not conditional on the weather regime. Quantile regression would be a natural upgrade.
 * GitHub disables scheduled workflows after 60 days without repository activity in public repos. A commit (or re-enabling the workflow) restarts them.
 
 ## 10. How to reproduce
 
-See [README.md](README.md) §4 for the full setup (API keys, GitHub secrets, one-off backfill workflow, Streamlit deployment). Offline, everything runs with a local feature store: `python main.py backfill && python main.py train && python main.py agents --mode daily && streamlit run dashboard/app.py`. Tests: `python -m pytest -q tests` (25 tests, offline; the end-to-end test runs on both the local store and a fake Hugging Face Hub).
+See [README.md](README.md) §4 for the full setup (API keys, GitHub secrets, one-off backfill workflow, Streamlit deployment). Offline, everything runs with a local feature store: `python main.py backfill && python main.py train && python main.py agents --mode daily && streamlit run dashboard/app.py`. Tests: `python -m pytest -q tests` (27 tests, offline; the end-to-end test runs on both the local store and a fake Hugging Face Hub).

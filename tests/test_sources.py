@@ -65,3 +65,53 @@ def test_close_station_is_used_directly(monkeypatch):
 
 def test_distance_km():
     assert 580 < aqicn.distance_km(*KARACHI, 23.03, 72.47) < 600
+
+
+def test_openweather_keeps_current_data_when_history_times_out(monkeypatch):
+    import requests as rq
+
+    from agentweather.sources import openweather
+
+    now = int(pd.Timestamp.now(tz="UTC").timestamp())
+
+    def fake_get(url, params=None, timeout=None):
+        if url.endswith("air_pollution/history"):
+            raise rq.ReadTimeout("read timed out")
+        if url.endswith("air_pollution"):
+            return FakeOW({"list": [{"dt": now, "components": {"pm2_5": 40.0, "pm10": 80.0, "o3": 50.0,
+                                                               "no2": 20.0, "so2": 5.0, "co": 400.0}}]})
+        return FakeOW({"dt": now, "main": {"temp": 21.0, "humidity": 40}, "wind": {"speed": 3.0, "deg": 40}})
+
+    monkeypatch.setattr(openweather.requests, "get", fake_get)
+    import agentweather.utils as u
+    monkeypatch.setattr(u.time, "sleep", lambda s: None)  # no retry back-off in tests
+    df = openweather.fetch_recent(*KARACHI, api_key="k")
+    assert len(df) == 1
+    assert df["temperature"].iloc[0] == 21.0 and df["pm2_5"].iloc[0] == 40.0
+
+
+class FakeOW:
+    status_code = 200
+
+    def __init__(self, data):
+        self._data = data
+        self.text = ""
+
+    def json(self):
+        return self._data
+
+
+def test_offline_station_is_skipped_for_the_next_close_one(monkeypatch):
+    old = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=3)).isoformat()
+    offline = _feed("Karachi US Consulate", 24.84, 67.03, aqi="-")
+    offline["time"] = {"iso": old}
+    calls = _patch(monkeypatch, {
+        "feed/geo:": _feed("SAC ISRO Bopal, Ahmedabad, India", 23.03, 72.47),
+        "map/bounds/": [{"uid": 11790, "lat": 24.84, "lon": 67.03, "aqi": "-"},
+                        {"uid": 7, "lat": 24.95, "lon": 67.10, "aqi": "99"}],
+        "feed/@11790/": offline,
+        "feed/@7/": _feed("Karachi east", 24.95, 67.10, aqi=99),
+    })
+    df = aqicn.fetch_current(*KARACHI, token="t")
+    assert df["aqi"].iloc[0] == 99
+    assert calls == ["feed/geo:24.8607;67.0011/", "map/bounds/", "feed/@11790/", "feed/@7/"]
