@@ -63,9 +63,12 @@ LAND_WIND_SECTOR = (
 # --------------------------------------------------------------------------- API keys
 OPENWEATHER_API_KEY = _env("OPENWEATHER_API_KEY")
 AQICN_TOKEN = _env("AQICN_TOKEN")
+AQICN_MAX_DISTANCE_KM = _env_float("AQICN_MAX_DISTANCE_KM", 50.0)  # farther stations are not this city
 GROQ_API_KEY = _env("GROQ_API_KEY")
-GROQ_MODEL = _env("GROQ_MODEL", "llama-3.3-70b-versatile")
-GROQ_FALLBACK_MODEL = _env("GROQ_FALLBACK_MODEL", "llama-3.1-8b-instant")
+# Groq retired the Llama 3.x models from self-serve in 2026; GPT-OSS is its production
+# text line-up. If a model disappears, llm.py asks Groq for its model list and switches.
+GROQ_MODEL = _env("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_FALLBACK_MODEL = _env("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b")
 # Optional second provider (any OpenAI-compatible endpoint, e.g. OpenRouter).
 ALT_LLM_BASE_URL = _env("ALT_LLM_BASE_URL")
 ALT_LLM_API_KEY = _env("ALT_LLM_API_KEY")

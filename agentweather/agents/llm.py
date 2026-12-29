@@ -5,6 +5,10 @@ OpenAI-compatible provider -> deterministic template (handled by the caller
 when `complete` returns None). Every attempt is written to `agent_call_log`
 (prompt, response, latency, status) and every failed attempt also to
 `agent_failure_log`.
+
+Providers retire models. When Groq answers "model not found", the client asks
+Groq for its current model list once, adds the best available text models to
+the chain, and skips the retired model for the rest of the process.
 """
 from __future__ import annotations
 
@@ -19,6 +23,12 @@ from ..store import get_store
 from ..utils import log, naive_utc, new_id, utcnow
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+# preference order when a configured model has been retired
+MODEL_PREFERENCE = ("gpt-oss-120b", "gpt-oss-20b", "llama-4", "llama-3.3", "qwen", "kimi", "llama")
+NOT_TEXT = ("whisper", "tts", "orpheus", "guard", "safeguard", "embed", "compound", "playai")
+_RETIRED: set[str] = set()
+_DISCOVERED: dict[str, list[str]] = {}
 
 
 @dataclass
@@ -32,9 +42,12 @@ class Provider:
 def providers() -> list[Provider]:
     chain = []
     if config.GROQ_API_KEY:
-        chain.append(Provider("groq", GROQ_URL, config.GROQ_API_KEY, config.GROQ_MODEL))
-        if config.GROQ_FALLBACK_MODEL and config.GROQ_FALLBACK_MODEL != config.GROQ_MODEL:
-            chain.append(Provider("groq", GROQ_URL, config.GROQ_API_KEY, config.GROQ_FALLBACK_MODEL))
+        for model in dict.fromkeys(m for m in (config.GROQ_MODEL, config.GROQ_FALLBACK_MODEL) if m):
+            if model not in _RETIRED:
+                chain.append(Provider("groq", GROQ_URL, config.GROQ_API_KEY, model))
+        for model in _DISCOVERED.get("groq", []):
+            if model not in _RETIRED and all(p.model != model for p in chain):
+                chain.append(Provider("groq", GROQ_URL, config.GROQ_API_KEY, model))
     if config.ALT_LLM_BASE_URL and config.ALT_LLM_API_KEY and config.ALT_LLM_MODEL:
         url = config.ALT_LLM_BASE_URL.rstrip("/")
         if not url.endswith("/chat/completions"):
@@ -44,12 +57,49 @@ def providers() -> list[Provider]:
 
 
 class LLMClient:
-    def __init__(self, run_id: str, store=None, chain: list[Provider] | None = None, transport=None):
+    def __init__(self, run_id: str, store=None, chain: list[Provider] | None = None, transport=None,
+                 lister=None):
         self.run_id = run_id
         self.store = store or get_store()
         self.chain = providers() if chain is None else chain
         self.transport = transport or requests.post  # injectable for tests
+        self.lister = lister or requests.get  # model list, injectable for tests
         self.calls: list[dict] = []
+
+    @staticmethod
+    def _is_retired(prov: Provider, status: str, error: str) -> bool:
+        return prov.name == "groq" and status == "http_error" and (
+            "model_not_found" in error or "decommissioned" in error or "does not exist" in error)
+
+    def _substitutes(self, prov: Provider) -> list[Provider]:
+        """Text models Groq currently serves, best first (fetched once per process)."""
+        if prov.name not in _DISCOVERED:
+            names: list[str] = []
+            try:
+                resp = self.lister(GROQ_MODELS_URL, headers={"Authorization": f"Bearer {prov.api_key}"},
+                                   timeout=config.LLM_TIMEOUT_S)
+                if resp.status_code < 400:
+                    ids = [m.get("id", "") for m in resp.json().get("data", []) if m.get("active", True)]
+                    ids = [i for i in ids if i and not any(x in i.lower() for x in NOT_TEXT)]
+                    rank = {i: next((k for k, pat in enumerate(MODEL_PREFERENCE) if pat in i.lower()), len(MODEL_PREFERENCE))
+                            for i in ids}
+                    names = sorted(ids, key=lambda i: (rank[i], i))[:3]
+            except Exception as exc:  # noqa: BLE001 - discovery is best effort
+                log.warning("Could not list %s models: %s", prov.name, exc)
+            _DISCOVERED[prov.name] = names
+            if names:
+                log.warning("%s model '%s' is retired; switching to available models %s", prov.name, prov.model, names)
+        return [Provider(prov.name, prov.url, prov.api_key, m) for m in _DISCOVERED[prov.name] if m not in _RETIRED]
+
+    @staticmethod
+    def _payload(prov: Provider, system: str, user: str, max_tokens: int, temperature: float) -> dict:
+        payload = {"model": prov.model, "temperature": temperature, "max_tokens": max_tokens,
+                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        if "gpt-oss" in prov.model:
+            # reasoning models spend tokens thinking before they answer
+            payload["reasoning_effort"] = "low"
+            payload["max_tokens"] = max_tokens + 1500
+        return payload
 
     def _log(self, row: dict) -> None:
         self.calls.append(row)
@@ -73,16 +123,18 @@ class LLMClient:
             self._log(row)
             return None, {"source": "template", "reason": "missing_api_key"}
 
-        for attempt, prov in enumerate(self.chain, start=1):
-            is_last = attempt == len(self.chain)
+        chain = [p for p in self.chain if p.model not in _RETIRED] or list(self.chain)
+        attempt = 0
+        while attempt < len(chain):
+            prov = chain[attempt]
+            attempt += 1
             t0 = time.perf_counter()
             text, status, error, usage = "", "success", "", {}
             try:
                 resp = self.transport(
                     prov.url,
                     headers={"Authorization": f"Bearer {prov.api_key}", "Content-Type": "application/json"},
-                    json={"model": prov.model, "temperature": temperature, "max_tokens": max_tokens,
-                          "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
+                    json=self._payload(prov, system, user, max_tokens, temperature),
                     timeout=config.LLM_TIMEOUT_S,
                 )
                 if resp.status_code == 429:
@@ -102,6 +154,17 @@ class LLMClient:
             except Exception as exc:  # network errors, malformed JSON, ...
                 status, error = "error", f"{type(exc).__name__}: {exc}"[:300]
             latency = (time.perf_counter() - t0) * 1000
+            if self._is_retired(prov, status, error):
+                _RETIRED.add(prov.model)
+                tried = {p.model for p in chain}
+                fresh = [p for p in self._substitutes(prov) if p.model not in tried]
+                chain[attempt:attempt] = fresh  # try the substitutes next
+                # later calls: the substitutes take the retired model's place in the chain
+                rebuilt: list[Provider] = []
+                for p in self.chain:
+                    rebuilt.extend(fresh if p.model == prov.model else ([] if p.model in _RETIRED else [p]))
+                self.chain = list({p.model: p for p in rebuilt}.values())
+            is_last = attempt == len(chain)
             row = self._row(agent, prov.name, prov.model, prompt, text, latency, status, error, attempt, usage)
             if status != "success":
                 row["next_action"] = "template_fallback" if is_last else "next_provider"

@@ -32,6 +32,99 @@ def _run_date(store) -> str:
     return pd.Timestamp.now(tz=config.CITY_TZ).strftime("%d %B %Y")
 
 
+def _deployed_scores(vp: pd.DataFrame, run_id: str, metric: str) -> dict | None:
+    """RMSE/MAE/R² of the deployed champion's stored validation predictions."""
+    from agentweather.evaluation import score
+
+    rows = vp[(vp["train_run_id"] == run_id) & (vp["metric"] == metric)]
+    if rows.empty:
+        return None
+    a, p = rows["actual"].to_numpy(float), rows["predicted"].to_numpy(float)
+    if metric == "wind_direction":  # score() expects (sin, cos) columns for directions
+        a = np.c_[np.sin(np.deg2rad(a)), np.cos(np.deg2rad(a))]
+        p = np.c_[np.sin(np.deg2rad(p)), np.cos(np.deg2rad(p))]
+    return score(metric, a, p)
+
+
+def _rate_range(ae: pd.DataFrame, shift: str) -> str:
+    """'a–b %' over the drift-injection detection rates for one shift size."""
+    rows = ae[ae["item"].str.startswith(f"data drift: detection rate, {shift} shift")]
+    vals = rows["value"].astype(float).dropna() * 100
+    if vals.empty:
+        return "(not measured)"
+    lo, hi = vals.min(), vals.max()
+    return f"{lo:.0f} %" if round(lo) == round(hi) else f"{lo:.0f}–{hi:.0f} %"
+
+
+def _alert_sentence(ae: pd.DataFrame, micro: dict, n_val: int) -> str:
+    """Describe alert quality rule by rule, only from the evaluation numbers."""
+    rules = ae[(ae["section"] == "alert_quality") & ~ae["item"].str.startswith(("ALL RULES", "live:"))]
+    parts, quiet, low_recall_aqi, rain = [], [], False, None
+    for _, r in rules.iterrows():
+        d = json.loads(r["details"]) if str(r["details"]).startswith("{") else {}
+        act, alt = int(d.get("actual_hours", 0)), int(d.get("alert_hours", 0))
+        name = f"*{r['item']}*"
+        if r["item"].startswith("rain likely"):
+            rain = d
+        if act == 0 and alt == 0:
+            quiet.append(r["item"].split(" ")[0] if r["item"].split(" ")[0] in ("UV", "wind") else r["item"])
+            continue
+        if np.isfinite(d.get("f1", np.nan)):
+            parts.append(f"{name}: F1 {d['f1']:.2f} (precision {d['precision']:.2f}, recall {d['recall']:.2f}, "
+                         f"{act} hazard hours)")
+        elif alt == 0:
+            parts.append(f"{name}: {act} hazard hours, none alerted")
+        else:
+            parts.append(f"{name}: {alt} alerted hours, {act} hazard hours, {int(d.get('tp', 0))} correct")
+        if r["item"].startswith("aqi") and act > 0 and d.get("recall", 1) < 0.5:
+            low_recall_aqi = True
+    text = (f"Across all rules (micro-average) the alerts reach **precision {micro['precision']:.2f}, "
+            f"recall {micro['recall']:.2f}, F1 {micro['f1']:.2f}**. Rule by rule: " + "; ".join(parts) + ". ")
+    if quiet:
+        text += "These hazards neither occurred nor were alerted in the window: " + ", ".join(sorted(set(quiet))) + ". "
+    if low_recall_aqi:
+        text += ("The higher AQI levels are under-alerted because the champion under-forecasts the sharpest AQI peaks "
+                 "(regression to the mean). ")
+    if rain and rain.get("actual_hours", 0) > 0 and rain.get("recall", 0) < 0.5:
+        share = rain["actual_hours"] / max(n_val, 1) * 100
+        text += (f"Light rain fell in {rain['actual_hours']} hours on {rain.get('hazard_days', '?')} days "
+                 f"(≈ {share:.0f} % of validation hours), but the forecast rain probability rarely reached 70 %, so the "
+                 "*rain likely* advisory missed most of them: rain is rare in the dry season and the models' probabilities stay low. ")
+    text += ("Two remedies are documented: alerting on a lower forecast threshold (e.g. AQI ≥ 140, rain probability ≥ 40 %) "
+             "trades precision for recall, and the monsoon months will give the rain models far more positive examples.")
+    return text
+
+
+def _llm_sentence(calls: pd.DataFrame) -> str:
+    """Describe the LLM calls actually logged (no hand-written outcome)."""
+    tail = ("The **fault-injection test** drives the real `LLMClient` through timeouts, HTTP 429, HTTP 503, invalid "
+            "output and a primary outage. Every case either recovers on the secondary model or falls back to the "
+            "template, and every attempt is logged (score 1.00 = behaved as specified). "
+            "`test_llm_success_path_through_alert_and_report_agents` verifies that valid LLM output is parsed, validated "
+            "and stored, and `test_retired_models_are_replaced_by_available_ones` that a retired model is replaced "
+            "automatically. The dashboard's *LLM call log* and *Failed agent calls* panels and this evaluation (rerun "
+            "daily by the training workflow) report live success rates and latencies.")
+    if calls.empty:
+        return "No LLM call has been logged yet. " + tail
+    n = len(calls)
+    status = calls["status"].value_counts()
+    ok = calls[calls["status"] == "success"]
+    parts = [f"{n} LLM calls were logged: " + ", ".join(f"{k} {v}" for k, v in status.items()) + "."]
+    if len(ok):
+        parts.append(f"Successful calls took a median {ok['latency_ms'].median():.0f} ms "
+                     f"(models: {', '.join(sorted(ok['model'].unique()))}).")
+    if status.get("missing_api_key", 0) == n:
+        parts.append("No LLM key was configured in these runs, so every bulletin and report came from the deterministic "
+                     "templates, and the system never went without output, which is the fallback behaviour required.")
+    retired = calls[calls["error"].astype(str).str.contains("model_not_found|does not exist", regex=True)]
+    if len(retired):
+        models = ", ".join(f"`{m}`" for m in sorted(retired["model"].unique()))
+        parts.append(f"{len(retired)} failures were Groq answering *model not found*: the provider had retired {models}. "
+                     "The fallback chain published the template text every time, and the client now uses Groq's "
+                     "current GPT-OSS models and switches automatically when a model is retired (issue 17).")
+    return " ".join(parts) + " " + tail
+
+
 def latest(df, key, time_col):
     return df[df[key] == df.sort_values(time_col)[key].iloc[-1]]
 
@@ -68,9 +161,13 @@ def main(template: Path, output: Path) -> None:
     n_beat = 0
     for m, r in champ.iterrows():
         e = ev[(ev["metric"] == m) & (ev["model_type"] == r["deployed_model"])].iloc[0]
-        n_beat += int(e["rmse"] < e["naive_rmse"])
-        rows.append(f"| {m} | {r['deployed_model']} (v{int(r['deployed_version'])}) | {e['rmse']:.3f} | {e['mae']:.3f} | "
-                    f"{e['r2']:.3f} | {e['naive_rmse']:.3f} | {e['skill_vs_naive'] * 100:+.1f}% |")
+        # Score the model actually deployed: when the champion was kept, that is the
+        # incumbent re-scored on this window, not the freshly trained model of its type.
+        d = _deployed_scores(vp, r["train_run_id"], m) or {"rmse": e["rmse"], "mae": e["mae"], "r2": e["r2"]}
+        n_beat += int(d["rmse"] < e["naive_rmse"])
+        skill = 1 - d["rmse"] / e["naive_rmse"] if e["naive_rmse"] else np.nan
+        rows.append(f"| {m} | {r['deployed_model']} (v{int(r['deployed_version'])}) | {d['rmse']:.3f} | {d['mae']:.3f} | "
+                    f"{d['r2']:.3f} | {e['naive_rmse']:.3f} | {skill * 100:+.1f}% |")
 
     vt = pd.to_datetime(vp["datetime"])
     val_window = f"{vt.min():%d %b %Y} – {vt.max():%d %b %Y}, {int(ev['n_val'].max())} hourly targets per metric"
@@ -135,36 +232,16 @@ def main(template: Path, output: Path) -> None:
         return float(r["value"].iloc[0]) if len(r) else np.nan
 
     micro = json.loads(ae[ae["item"] == "ALL RULES (micro-average)"]["details"].iloc[0])
-    rain = json.loads(ae[ae["item"].str.startswith("rain likely")]["details"].iloc[0])
-    alert_sentence = (
-        f"Across all rules (micro-average) the alerts reach **precision {micro['precision']:.2f}, recall {micro['recall']:.2f}, "
-        f"F1 {micro['f1']:.2f}**. In the December validation window the dominant hazard was winter smog: the "
-        "*unhealthy for sensitive groups* AQI alert is reliable (F1 ≈ 0.8), while the *unhealthy* (AQI ≥ 151) level has "
-        "good precision but low recall, because the champion under-forecasts the sharpest AQI peaks "
-        "(regression to the mean). Heat, UV ≥ 6, heavy-rain, humidity and wind hazards neither occurred nor were "
-        f"falsely alerted. Light rain fell in {rain['actual_hours']} hours on {rain['hazard_days']} days, but no hour "
-        "reached a forecast rain probability of 70 %, so the *rain likely* advisory missed them: rain is rare "
-        "(≈ 6 % of hours) and the models' probabilities stay low in the dry season. Two remedies are documented: "
-        "alerting on a lower forecast threshold (e.g. AQI ≥ 140, rain probability ≥ 40 %) trades precision for "
-        "recall, and the monsoon months will give the rain models far more positive examples.")
+    alert_sentence = _alert_sentence(ae, micro, int(ev["n_val"].max()))
     drift_sentence = (
         f"With calibrated thresholds, a clean week trips a given feature only **{val('data drift: false-alarm rate (per feature)') * 100:.1f} %** "
         f"of the time, and a week raises *any* data-drift event {val('data drift: false-alarm rate (clean weeks, any of 10 features)') * 100:.0f} % of the time. "
         "Because retraining requires model drift, three or more drifting metrics, or a severe shift, data drift alone rarely triggers "
-        f"training. Injected shifts of +2σ are detected {min(val('data drift: detection rate, +2σ shift in aqi'), val('data drift: detection rate, +2σ shift in humidity')) * 100:.0f}–100 % of the time; "
-        "+1σ shifts are harder for volatile features like AQI and wind, whose natural week-to-week swings are themselves about 1.5σ. "
+        f"training. Injected shifts of +2σ are detected {_rate_range(ae, '+2σ')} of the time and +1σ shifts {_rate_range(ae, '+1σ')}: "
+        "small shifts are harder to separate from the natural week-to-week swings of volatile features such as AQI and wind. "
         f"Model drift raises a false alarm in {val('model drift: false-alarm rate (clean 72 h windows)') * 100:.0f} % of clean 72 h windows "
         f"and catches a forecast bias of 2×RMSE in {val('model drift: detection rate (+2×RMSE forecast bias)') * 100:.0f} % of windows.")
-    total_calls = val("total LLM calls")
-    llm_sentence = (
-        f"In the reproduced runs no LLM key was configured, so all {total_calls:.0f} calls were logged as failures "
-        "(`missing_api_key`) and every bulletin and report was published from the deterministic templates. The system never "
-        "went without output, which is exactly the fallback behaviour required. The **fault-injection test** drives the real "
-        "`LLMClient` through timeouts, HTTP 429, HTTP 503, invalid output and a primary outage. Every case either recovers on "
-        "the secondary model or falls back to the template, and every attempt is logged (score 1.00 = behaved as specified). "
-        "`test_llm_success_path_through_alert_and_report_agents` verifies that valid LLM output is parsed, validated and stored. "
-        "Once `GROQ_API_KEY` is set, the dashboard's *LLM call log* and *Failed agent calls* panels and this evaluation "
-        "(rerun daily by the training workflow) report live success rates and latencies.")
+    llm_sentence = _llm_sentence(s.read("agent_call_log"))
 
     repl = {
         "{{RUN_DATE}}": _run_date(s),
